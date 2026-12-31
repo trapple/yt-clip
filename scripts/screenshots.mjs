@@ -89,35 +89,52 @@ try {
     await page.waitForTimeout(500);
   };
 
+  // seek した先の映像が届くまで待つ。待たないと YouTube の読み込み中の輪が写る
+  await page.waitForFunction(
+    () => {
+      const video = document.querySelector("video.html5-main-video");
+      return video !== null && !video.seeking && video.readyState >= 3;
+    },
+    undefined,
+    { timeout: WAIT_TIMEOUT_MS },
+  );
+  // 輪が消えるアニメーションのぶん
+  await page.waitForTimeout(1000);
+
   await framePlayerAndBar(0.72);
   await page.screenshot({ path: `${OUT_DIR}/1-range.png` });
   console.log(`${OUT_DIR}/1-range.png`);
 
-  /**
-   * バー全体 (開いているパネルも含む) が画面に収まるよう送る。
-   *
-   * **上端ではなく下端を基準にする。** 設定項目が増えるとパネルは下へ伸びるので、
-   * 上端を固定していると新しい項目が画面外へこぼれる (モードを足したときに
-   * 「最大秒数」が切れた)
-   */
-  const frameWholeBar = async (bottomMarginPx) => {
-    await page.evaluate((margin) => {
-      const element = document.getElementById("yt-clip-bar");
-      if (element === null) throw new Error("バーが見つかりません");
-      const bottom = element.getBoundingClientRect().bottom + window.scrollY;
-      window.scrollTo({
-        top: bottom - window.innerHeight + margin,
-        behavior: "instant",
-      });
-    }, bottomMarginPx);
-    // スクロール後の再描画を待つ
-    await page.waitForTimeout(500);
-  };
+  // 設定は popup にある。ツールバーの popup そのものは Playwright から開けないので、
+  // popup のページを 1280x800 の中央に置いて撮る。拡張の id は service worker の URL から取る
+  const worker =
+    context.serviceWorkers()[0] ??
+    (await context.waitForEvent("serviceworker", { timeout: WAIT_TIMEOUT_MS }));
+  const extensionId = new URL(worker.url()).host;
+  const watchTabId = await worker.evaluate(async () => {
+    const tabs = await chrome.tabs.query({ url: "https://www.youtube.com/*" });
+    return tabs[0]?.id;
+  });
+  if (watchTabId === undefined) throw new Error("YouTube のタブが見つかりません");
 
-  // 設定パネルを開く。パネルのぶん背が伸びるので枠取りを取り直す
-  await bar.getByRole("button", { name: "⚙" }).click();
-  await frameWholeBar(24);
-  await page.screenshot({ path: `${OUT_DIR}/2-settings.png` });
+  const popup = await context.newPage();
+  // タブとして開くと「前のタブ」が popup 自身になる。実際の popup と同じく YouTube のタブを
+  // 指させて、ハッシュタグ欄にチャンネル名が出た状態で撮る
+  await popup.addInitScript((id) => {
+    chrome.tabs.query = () => Promise.resolve([{ id }]);
+  }, watchTabId);
+  await popup.goto(`chrome-extension://${extensionId}/src/popup/popup.html`, {
+    timeout: NAV_TIMEOUT_MS,
+  });
+  await popup
+    .locator("[data-role=save]:enabled")
+    .waitFor({ state: "visible", timeout: WAIT_TIMEOUT_MS });
+  await popup.addStyleTag({
+    content:
+      "html { min-height: 100%; display: flex; align-items: center; justify-content: center; background: #e5e5e5; }" +
+      " body { box-shadow: 0 4px 16px rgba(0,0,0,0.25); border-radius: 8px; }",
+  });
+  await popup.screenshot({ path: `${OUT_DIR}/2-settings.png` });
   console.log(`${OUT_DIR}/2-settings.png`);
 } finally {
   await context.close();

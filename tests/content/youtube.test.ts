@@ -238,12 +238,25 @@ type StorageListener = (
 
 /** chrome.storage.sync が返す設定。テストごとに差し替える */
 let storedSettings: Record<string, unknown> = {};
-let storageListener: StorageListener | null = null;
+let storageListeners: StorageListener[] = [];
+/** chrome.storage.local に保存されたオン / オフ */
+let storedEnabled = true;
+
+/** popup のスイッチを切り替える */
+async function setEnabled(next: boolean): Promise<void> {
+  storedEnabled = next;
+  for (const listener of [...storageListeners]) {
+    listener({ enabled: { newValue: next } }, "local");
+  }
+  await flush();
+}
 
 /** 別のタブで設定が変わったことを届ける */
 function changeSettings(next: Record<string, unknown>): void {
   storedSettings = next;
-  storageListener?.({ settings: { newValue: next } }, "sync");
+  for (const listener of [...storageListeners]) {
+    listener({ settings: { newValue: next } }, "sync");
+  }
 }
 
 function installGlobals(): void {
@@ -293,10 +306,17 @@ function installGlobals(): void {
           Promise.resolve({ settings: storedSettings }),
         set: (): Promise<void> => Promise.resolve(),
       },
-      // 別のタブで設定を変えられたときに拾う経路
+      local: {
+        get: (): Promise<Record<string, unknown>> =>
+          Promise.resolve({ enabled: storedEnabled }),
+      },
+      // popup で設定やオン / オフを変えられたときに拾う経路
       onChanged: {
         addListener: (fn: StorageListener): void => {
-          storageListener = fn;
+          storageListeners.push(fn);
+        },
+        removeListener: (fn: StorageListener): void => {
+          storageListeners = storageListeners.filter((item) => item !== fn);
         },
       },
     },
@@ -304,6 +324,9 @@ function installGlobals(): void {
       onMessage: {
         addListener: (fn: TabListener): void => {
           onMessage = fn;
+        },
+        removeListener: (fn: TabListener): void => {
+          if (onMessage === fn) onMessage = null;
         },
       },
       sendMessage: async (message: Message): Promise<{ state: ClipState }> => {
@@ -431,6 +454,10 @@ beforeAll(async () => {
 
   // chrome を用意してから読み込む。import 時に listener と observer を張る
   await import("@/content/youtube");
+  // オン / オフを読み終えてバーが出るまで。タイマーは回さない (回すと応答が返ってしまう)
+  for (let i = 0; i < 20 && document.getElementById("yt-clip-range") === null; i += 1) {
+    await Promise.resolve();
+  }
   // **応答が返る前**の状態を捕まえる。実機でも service worker は遷移した
   // ときにしか通知しないので、マウント直後は何も受け取っていない
   pointerEventsAtLoad = rangeBarElement().style.pointerEvents;
@@ -474,6 +501,7 @@ beforeEach(async () => {
   // DOM を作り直したので、observer に拾わせて操作 UI を載せ直す
   document.body.append(document.createElement("div"));
   await flush();
+  if (!storedEnabled) await setEnabled(true);
   // モードも既定へ戻す。edit のまま次のテストに入るとバーの見た目が変わる
   changeSettings({});
   // 前のテストの範囲・録画・監視をすべて捨てさせる
@@ -879,31 +907,136 @@ describe("録画の中止", () => {
   });
 });
 
-describe("設定", () => {
-  function settingsButton(): HTMLButtonElement {
-    const button = Array.from(
-      document.querySelectorAll<HTMLButtonElement>("#yt-clip-bar button"),
-    ).find((candidate) => candidate.textContent === "⚙");
-    if (button === undefined) throw new Error("設定ボタンがありません");
-    return button;
-  }
-
-  test("バーに設定ボタンが出る", () => {
-    expect(settingsButton().title).toBe("設定");
+describe("設定は popup にある", () => {
+  test("バーに ⚙ も入力欄も無い", () => {
+    const bar = document.getElementById("yt-clip-bar");
+    expect(bar?.textContent).not.toContain("⚙");
+    expect(bar?.querySelectorAll("input, select")).toHaveLength(0);
   });
 
-  test("押すとパネルが開き、もう一度押すと閉じる", () => {
-    const panel = document.querySelector<HTMLElement>(
-      "#yt-clip-setting-hashtags",
-    )?.closest("div[style]")?.parentElement;
-    if (panel == null) throw new Error("パネルがありません");
-    expect(panel.hidden).toBe(true);
+  function askChannel(): unknown {
+    let response: unknown;
+    onMessage?.({ type: "channel/get" }, {}, (value) => {
+      response = value;
+    });
+    return response;
+  }
 
-    settingsButton().click();
-    expect(panel.hidden).toBe(false);
+  test("popup にいまの動画のチャンネルを答える", () => {
+    expect(askChannel()).toEqual({
+      channel: { id: META_A.channelId, name: CHANNEL.name },
+    });
+  });
 
-    settingsButton().click();
-    expect(panel.hidden).toBe(true);
+  test("動画の再生画面以外では null を答える", () => {
+    // DOM に前の動画のチャンネルが残っていても、それを答えない
+    history.pushState({}, "", "/");
+    expect(askChannel()).toEqual({ channel: null });
+  });
+});
+
+describe("オン / オフ", () => {
+  function ours(): Element[] {
+    return [...document.querySelectorAll("[id^='yt-clip']")];
+  }
+
+  test("オフにすると拡張の要素と listener が無くなり、DOM が変わっても戻らない", async () => {
+    emit({ kind: "ready", segments: [RANGE], meta: META_A });
+    await flush();
+    expect(overlay()).not.toBeNull();
+
+    await setEnabled(false);
+    expect(ours()).toEqual([]);
+    expect(onMessage).toBeNull();
+    // 残るのはスイッチの見張りだけ
+    expect(storageListeners).toHaveLength(1);
+
+    sent = [];
+    document.body.append(document.createElement("div"));
+    await flush();
+    expect(ours()).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
+  test("オンに戻すと読み込み直さずにバーと範囲が戻る", async () => {
+    emit({ kind: "ready", segments: [RANGE], meta: META_A });
+    await flush();
+    await setEnabled(false);
+    await setEnabled(true);
+
+    expect(statusText()).toBe("0:10 〜 0:20 (10秒)");
+    expect(overlay()).not.toBeNull();
+    expect(rangeBarElement().style.pointerEvents).not.toBe("none");
+  });
+
+  test("エディットで複数の区間があっても、オンに戻して消えない", async () => {
+    // 設定より先に状態を取り戻すと、モードが変わったとみなして RESET_MARKS で消す
+    changeSettings({ mode: "edit" });
+    const segments = [RANGE, { startSec: 30, endSec: 40 }];
+    emit({ kind: "ready", segments, meta: META_A });
+    await flush();
+    await setEnabled(false);
+    sent = [];
+    await setEnabled(true);
+
+    expect(clipEvents()).toEqual([]);
+    expect(swState).toMatchObject({ kind: "ready", segments });
+    expect(document.querySelectorAll("[data-role='segment']")).toHaveLength(2);
+  });
+
+  test("録画中にオフにすると中止を送り、録画を止めてから消える", async () => {
+    emit({ kind: "recording", segments: [RANGE], meta: META_A });
+    command("recorder/start");
+    await flush();
+    expect(startedRecorder().state).toBe("recording");
+    sent = [];
+
+    await setEnabled(false);
+
+    expect(clipEvents()).toEqual([{ type: "CANCEL_RECORDING" }]);
+    expect(swState.kind).toBe("ready");
+    expect(startedRecorder().state).toBe("inactive");
+    expect(video.pendingFrames()).toBe(0);
+    expect(ours()).toEqual([]);
+  });
+
+  test("書き出し中にオフにすると、録画結果を送り終えてから消える", async () => {
+    emit({ kind: "recording", segments: [RANGE], meta: META_A });
+    command("recorder/start");
+    await flush();
+    emit({ kind: "encoding", segments: [RANGE], meta: META_A });
+
+    await setEnabled(false);
+    expect(ours()).not.toEqual([]);
+
+    command("recorder/stop");
+    await flush();
+    expect(sent.some((message) => message.type === "recorder/done")).toBe(true);
+    expect(ours()).toEqual([]);
+  });
+
+  test("録画していないタブは、別のタブの録画中でもその場で消える", async () => {
+    // busy な状態を応答でだけ知る (state/changed は録画対象のタブにしか来ない)
+    await setEnabled(false);
+    swState = { kind: "recording", segments: [RANGE], meta: META_A };
+    await setEnabled(true);
+    sent = [];
+
+    await setEnabled(false);
+    expect(ours()).toEqual([]);
+    expect(clipEvents()).toEqual([]);
+  });
+
+  test("seek を待つ間にオフにしたら、再生を始めない", async () => {
+    emit({ kind: "ready", segments: [RANGE], meta: META_A });
+    await flush();
+    const play = vi.spyOn(video.element, "play");
+
+    clickButton("▶ 範囲を見る");
+    await setEnabled(false);
+
+    expect(play).not.toHaveBeenCalled();
+    expect(video.pendingFrames()).toBe(0);
   });
 });
 

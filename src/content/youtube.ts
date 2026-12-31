@@ -20,7 +20,6 @@ import {
   type BarAction,
 } from "@/content/actions";
 import { createRangeBar, type RangeBar } from "@/content/range-bar";
-import { createSettingsPanel } from "@/content/settings-panel";
 import { BAR_STYLE, applyPalette, isDarkTheme } from "@/content/styles";
 import { fixVideoDisplayMatrix } from "@/content/display-matrix";
 import { makeDefaultRange } from "@/content/range-math";
@@ -32,14 +31,15 @@ import {
 } from "@/content/recorder";
 import { createSegmentList, type SegmentList } from "@/content/segment-list";
 import { YT_SELECTORS } from "@/content/selectors";
+import { createSwitchDriver } from "@/content/switch-driver";
 import { encodeBase64 } from "@/shared/base64";
-import type { Message, MessageResponse } from "@/shared/messages";
+import type { ChannelResponse, Message, MessageResponse } from "@/shared/messages";
 import {
   loadSettings,
   mergeSettings,
   SETTINGS_KEY,
+  type Channel,
   type ClipMode,
-  type SettingsContext,
 } from "@/shared/settings";
 import { DEFAULT_MAX_CLIP_SEC, formatTime, validateRange } from "@/shared/time";
 import { isOverLimit, totalSec } from "@/shared/timeline";
@@ -120,6 +120,8 @@ let cancelPreview: (() => void) | null = null;
 let rangeBar: RangeBar | null = null;
 /** 再生位置の監視を張ったか。mount は DOM 変化のたびに呼ばれる */
 let playheadWatched = false;
+/** 再生位置のループの handle。stop() が止める */
+let playheadFrame = 0;
 /**
  * 1 クリップの最大長 (秒)。設定から読む。
  *
@@ -130,6 +132,34 @@ let playheadWatched = false;
  */
 let maxClipSec = DEFAULT_MAX_CLIP_SEC;
 let handle: RecorderHandle | null = null;
+
+/** start() から stop() までの間か */
+let running = false;
+/**
+ * start() と stop() のたびに進める回の番号。**非同期の続き (storage の読み・service worker の
+ * 応答・seek の完了) は、始めたときと同じ回のときだけ画面と動画に触る。** オフにした後に古い
+ * 続きが届いて、帯を描き直す・再生を始める・監視を張る、をしないため
+ */
+let runId = 0;
+
+/** 続きを始めたときの番号 id が、今走っている回のものか */
+function isCurrentRun(id: number): boolean {
+  return running && id === runId;
+}
+
+/**
+ * このタブで録画の準備・録画・書き出しが走っているか。**立っている間はオフでも stop を待つ。**
+ *
+ * `busy` では代用できない。`busy` は応答で受け取った写しで、録画していない別の YouTube タブでも
+ * 真になる。そのタブには state/changed が届かない (router は録画対象のタブにしか送らない) ので、
+ * `busy` でオフを待たせると永久に片付かない。だから state/changed を受けたときだけ立てる
+ */
+let capturing = false;
+/**
+ * `capturing` が立った回数 (= このタブで始まった録画の数)。オフのための中止の応答が、
+ * 送った後に始まった**別の録画**より古いかを見分ける
+ */
+let captureRun = 0;
 
 /**
  * 状態機械へイベントを送る。
@@ -142,9 +172,11 @@ function send(
   event: ClipEvent,
   accepted?: (state: ClipState) => boolean,
 ): void {
+  const id = runId;
   void chrome.runtime
     .sendMessage({ type: "clip/event", event } satisfies Message)
     .then((response: MessageResponse | undefined) => {
+      if (!isCurrentRun(id)) return;
       if (response === undefined) {
         setStatus("拡張から応答がありませんでした");
         return;
@@ -159,6 +191,7 @@ function send(
       );
     })
     .catch((error: unknown) => {
+      if (!isCurrentRun(id)) return;
       setStatus(`操作を送信できませんでした: ${String(error)}`);
     });
 }
@@ -170,13 +203,36 @@ function send(
  * 無効化で送れなかったとき、黙って捨てると service worker は `encoding` のまま、
  * popup は `actions: []` で操作不能になる。ユーザーに見せたうえで、小さい
  * `FAIL` を送って状態を抜けさせる。
+ *
+ * **送り終えたら resolve する** (届かずに FAIL を送り出した後でも。reject しない)
  */
-function notify(message: Message): void {
-  void chrome.runtime.sendMessage(message).catch((error: unknown) => {
-    setStatus(`拡張への送信に失敗しました: ${String(error)}`);
-    // 成果物を渡せていない以上、録画が中断されたのと結果は同じ
-    send({ type: "FAIL", reason: "recording-aborted" });
+function notify(message: Message): Promise<void> {
+  return chrome.runtime.sendMessage(message).then(
+    () => undefined,
+    (error: unknown) => {
+      setStatus(`拡張への送信に失敗しました: ${String(error)}`);
+      // 成果物を渡せていない以上、録画が中断されたのと結果は同じ
+      send({ type: "FAIL", reason: "recording-aborted" });
+    },
+  );
+}
+
+/**
+ * 録画の結末 (recorder/done・recorder/failed) を送る。**送り終えたら、このタブの録画は終わり。**
+ * state/changed は待たない。service worker が通知を返さないときに、オフが永久に待つため
+ */
+function notifyOutcome(message: Message): void {
+  const run = captureRun;
+  void notify(message).then(() => {
+    // 送っている間に次の録画が始まっていたら、そちらの旗は下ろさない
+    if (captureRun === run) endCapture();
   });
+}
+
+/** このタブの録画が終わった。オフを待っていたなら、ここで stop() が走る */
+function endCapture(): void {
+  capturing = false;
+  driver.reconcile();
 }
 
 function setStatus(text: string): void {
@@ -367,7 +423,7 @@ function applyStateToSelection(): void {
  * モードの変更を取り込む。
  *
  * **作りかけの区間は全部消す。** エディット (2 区間) からシンプルへ戻したとき、
- * 先頭だけ残すような半端な引き継ぎは何が消えたのか分からない。設定パネルの
+ * 先頭だけ残すような半端な引き継ぎは何が消えたのか分からない。設定の
  * 説明にも「モードを変えると作りかけの区間は消えます」と書いてある。
  *
  * **録画中は変えない。** 状態機械だけが戻り、録画が走り続けて取り残される。
@@ -588,14 +644,19 @@ async function onSeekPlay(sec: number): Promise<void> {
  * その手順はここ 1 箇所に置く
  */
 async function seekAndPlay(sec: number): Promise<HTMLVideoElement | null> {
+  const id = runId;
   try {
     // getVideo() を try の外に置くと、同期的な throw が Promise の拒否になり、
     // 呼び出し元の `void ...` で握り潰されてボタンが無反応に見える
     const video = getVideo();
     await seekTo(video, sec);
+    // 待つ間にオフにしたら再生を始めない。null を返せば、呼び出し側も監視を張らない
+    if (!isCurrentRun(id)) return null;
     await startPlayback(video);
+    if (!isCurrentRun(id)) return null;
     return video;
   } catch (error) {
+    if (!isCurrentRun(id)) return null;
     setStatus(`再生できませんでした: ${String(error)}`);
     return null;
   }
@@ -839,6 +900,7 @@ async function prepareRecording(
   startSec: number,
   expectedVideoId: string,
 ): Promise<void> {
+  const id = runId;
   try {
     // 範囲を作った動画と今の動画が違えば、範囲もタイトルも URL も別の動画の
     // もの。そのまま録ると B の映像に A のタイトルと URL が付いて投稿される。
@@ -892,10 +954,12 @@ async function prepareRecording(
 
     video.pause();
     await seekTo(video, startSec);
+    if (!isCurrentRun(id)) return;
 
     send({ type: "SEEK_DONE" });
     setStatus(`${qualityNote}録画の準備をしています…`);
   } catch (error) {
+    if (!isCurrentRun(id)) return;
     if (error instanceof DrmProtectedError) {
       send({ type: "FAIL", reason: "drm-protected" });
       setStatus(error.message);
@@ -913,18 +977,27 @@ async function prepareRecording(
 
 /** service worker からの指示で録画を始める */
 async function beginRecording(): Promise<void> {
+  const id = runId;
   try {
     const video = getVideo();
     const { mimeType } = pickMimeType();
     handle = await startRecording(video, mimeType, {
       onUnexpectedStop: (error) => {
         handle = null;
-        notify({ type: "recorder/failed", reason: error.message });
+        notifyOutcome({ type: "recorder/failed", reason: error.message });
       },
     });
-    notify({ type: "recorder/started" });
+    // 準備を待つ間にオフの中止が通っていたら、始まった録画はここで捨てる。
+    // 残すと、オフのページで MediaRecorder が回り続ける
+    if (!isCurrentRun(id)) {
+      abortRecording();
+      return;
+    }
+    void notify({ type: "recorder/started" });
   } catch (error) {
-    notify({ type: "recorder/failed", reason: String(error) });
+    // 中止で ready に戻った状態機械を、遅れて届く失敗で failed に落とさない
+    if (!isCurrentRun(id)) return;
+    notifyOutcome({ type: "recorder/failed", reason: String(error) });
   }
 }
 
@@ -936,11 +1009,14 @@ async function beginRecording(): Promise<void> {
  * MP4 の結合が要る
  */
 async function runRecording(segments: ClipRange[]): Promise<void> {
+  const id = runId;
   try {
     const video = getVideo();
     await startPlayback(video);
+    if (!isCurrentRun(id)) return;
     watchSegmentEnd(video, segments, 0);
   } catch (error) {
+    if (!isCurrentRun(id)) return;
     send({ type: "FAIL", reason: "playback-failed" });
     setStatus(`再生を開始できませんでした: ${String(error)}`);
   }
@@ -998,13 +1074,16 @@ async function advanceToSegment(
   }
 
   const recorder = handle;
+  const id = runId;
   try {
     recorder.pause();
     video.pause();
     setStatus(`${index + 1} / ${segments.length} 区間目へ移動中…`);
 
     await seekTo(video, segment.startSec);
+    if (!isCurrentRun(id)) return;
     await startPlayback(video);
+    if (!isCurrentRun(id)) return;
     await waitForFreshFrame(video);
 
     // **待っている間に録画が捨てられていないか確かめる。** 中止や失敗で
@@ -1025,6 +1104,7 @@ async function advanceToSegment(
     recorder.resume();
     watchSegmentEnd(video, segments, index);
   } catch (error) {
+    if (!isCurrentRun(id)) return;
     send({ type: "FAIL", reason: "seek-failed" });
     setStatus(`${FAILURE_MESSAGES["seek-failed"]}: ${String(error)}`);
   }
@@ -1033,7 +1113,7 @@ async function advanceToSegment(
 /** 録画を止めて結果を送る。拡張の IndexedDB は content script から触れない */
 async function finishRecording(): Promise<void> {
   if (handle === null) {
-    notify({ type: "recorder/failed", reason: "録画が開始されていません" });
+    notifyOutcome({ type: "recorder/failed", reason: "録画が開始されていません" });
     return;
   }
 
@@ -1062,27 +1142,27 @@ async function finishRecording(): Promise<void> {
       }
     }
 
-    notify({
+    notifyOutcome({
       type: "recorder/done",
       base64: encodeBase64(bytes),
       mimeType: blob.type,
     });
   } catch (error) {
-    notify({ type: "recorder/failed", reason: String(error) });
+    notifyOutcome({ type: "recorder/failed", reason: String(error) });
   }
 }
 
 /**
- * 設定パネルに渡す文脈。**開くたびに読む** (SPA 遷移で別のチャンネルへ移る)。
+ * popup の設定に渡すチャンネル (`channel/get` の応答)。**問われるたびに読む** (SPA 遷移で別の
+ * チャンネルへ移る)。動画の再生画面以外では null。前の動画のチャンネルを答えない。
  *
- * `getChannel` は見つからなくても throw しないので、ここに try/catch は要らない。
- * `buildBar` の中に閉じ込めないのは、同じスコープの他のクロージャがパネルを
- * 捕捉しているため、`buildBar` のスコープごと生き残ることになるから
+ * `getChannel` は見つからなくても throw しないので、ここに try/catch は要らない
  */
-function readChannelContext(): SettingsContext {
+function readChannel(): Channel | null {
+  if (currentVideoId() === null) return null;
   const channel = getChannel();
   // ID が取れないチャンネルは設定の鍵にできない。入力させない
-  return { channel: channel.id === "" ? null : channel };
+  return channel.id === "" ? null : channel;
 }
 
 function buildBar(): HTMLElement {
@@ -1119,15 +1199,9 @@ function buildBar(): HTMLElement {
   actions.id = ACTIONS_ID;
   actions.style.cssText = BAR_STYLE.row;
 
-  const settingsPanel = createSettingsPanel({ getContext: readChannelContext });
-  const settingsButton = makeButton("⚙", false, () => settingsPanel.toggle());
-  settingsButton.title = "設定";
-  // 右端へ寄せる。操作の並びから外して、押し間違いを減らす
-  settingsButton.style.cssText += "margin-left:auto;";
-
   // 「追加してから頭と尻を決める」順に並べる
   if (addButton !== null) row.append(addButton);
-  row.append(inButton, outButton, playButton, actions, status, settingsButton);
+  row.append(inButton, outButton, playButton, actions, status);
 
   // 拡大バーは生成直後は無効。範囲が確定して ready になったら有効化される
   rangeBar = createRangeBar({
@@ -1155,12 +1229,7 @@ function buildBar(): HTMLElement {
   });
 
   // 一覧を上、拡大バー、操作の順。区間を選んでからバーで調整する流れに合わせる
-  bar.append(
-    segmentList.element,
-    rangeBar.element,
-    row,
-    settingsPanel.element,
-  );
+  bar.append(segmentList.element, rangeBar.element, row);
   return bar;
 }
 
@@ -1179,9 +1248,9 @@ function watchPlayhead(): void {
       // ここで投げると監視が止まり、以降ずっと更新されなくなる
       rangeBar?.setPlayhead(null);
     }
-    requestAnimationFrame(step);
+    playheadFrame = requestAnimationFrame(step);
   };
-  requestAnimationFrame(step);
+  playheadFrame = requestAnimationFrame(step);
 }
 
 function mount(): void {
@@ -1234,7 +1303,15 @@ function mount(): void {
  * 直列 queue の中で応答を待つため、応答が遅れると以降のメッセージが 1 つも
  * 処理されなくなり、拡張を再読み込みするまで復帰できない。
  */
-chrome.runtime.onMessage.addListener((message: Message, _sender, sendResponse) => {
+function onRuntimeMessage(
+  message: Message,
+  _sender: chrome.runtime.MessageSender,
+  sendResponse: (response?: unknown) => void,
+): void {
+  if (message.type === "channel/get") {
+    sendResponse({ channel: readChannel() } satisfies ChannelResponse);
+    return;
+  }
   if (message.type === "recorder/start") {
     sendResponse();
     void beginRecording();
@@ -1248,7 +1325,17 @@ chrome.runtime.onMessage.addListener((message: Message, _sender, sendResponse) =
   if (message.type !== "state/changed") return;
   sendResponse();
 
-  const state = message.state;
+  // state/changed は録画対象のタブにしか届かない。busy の間は、このタブで録画が走っている
+  const nextCapturing = BUSY_KINDS.has(message.state.kind);
+  if (nextCapturing && !capturing) captureRun += 1;
+  capturing = nextCapturing;
+  handleStateChanged(message.state);
+  // オフを待っていたなら、ここで片付けてよくなったかもしれない
+  driver.reconcile();
+}
+
+/** 状態の通知を画面と録画に反映する */
+function handleStateChanged(state: ClipState): void {
   applyStateToDisplay(state);
 
   // ready を離れたら範囲再生の監視は用済み。残すと、旧 OUT 位置を通過した
@@ -1278,7 +1365,44 @@ chrome.runtime.onMessage.addListener((message: Message, _sender, sendResponse) =
   if (state.kind === "recording") {
     void runRecording(state.segments);
   }
-});
+}
+
+/**
+ * オフにしたが、このタブで録画が走っているので stop を待たされた。
+ *
+ * - seeking / recording: 中止を送る。バーの「■ 中止」と同じ経路で、区間は残り ready に戻る
+ * - encoding: 何もしない。ここで録画を捨てると recorder/done が送られず、service worker が
+ *   encoding で固まる。結末を送り終えたら notifyOutcome が片付けを進める
+ */
+function onStopDeferred(): void {
+  if (lastKind !== "seeking" && lastKind !== "recording") return;
+
+  const id = runId;
+  const run = captureRun;
+  // 応答を待つ間にオンへ戻して録り直していたら、新しい録画の状態が正
+  const stale = (): boolean => !isCurrentRun(id) || captureRun !== run;
+
+  // **応答が busy でなければ、state/changed を待たずに片付ける。** 通知は送りっぱなしなので、
+  // 届かなかったときに永久に待たないため。中止が拒まれた (既に encoding へ進んでいた) ときは
+  // 応答が busy のままなので、書き出しの結末を待つ
+  void chrome.runtime
+    .sendMessage({
+      type: "clip/event",
+      event: { type: "CANCEL_RECORDING" },
+    } satisfies Message)
+    .then((response: MessageResponse | undefined) => {
+      if (stale()) return;
+      if (response !== undefined && !BUSY_KINDS.has(response.state.kind)) {
+        endCapture();
+      }
+    })
+    .catch((error: unknown) => {
+      if (stale()) return;
+      // 受け手が居ない。待っても結末は届かないので片付ける
+      console.warn(`録画の中止を送れませんでした: ${String(error)}`);
+      endCapture();
+    });
+}
 
 /**
  * 読み込み時に状態機械へ知らせ、返ってきた状態に画面を合わせる。
@@ -1295,9 +1419,11 @@ chrome.runtime.onMessage.addListener((message: Message, _sender, sendResponse) =
  * content script はこれを送らない限り状態を 1 度も受け取れない。
  */
 function recoverFromState(): void {
+  const id = runId;
   void chrome.runtime
     .sendMessage({ type: "content/loaded" } satisfies Message)
     .then((response: MessageResponse | undefined) => {
+      if (!isCurrentRun(id)) return;
       if (response === undefined) {
         setStatus("拡張から応答がありませんでした");
         return;
@@ -1309,6 +1435,7 @@ function recoverFromState(): void {
       }
     })
     .catch((error: unknown) => {
+      if (!isCurrentRun(id)) return;
       // 拡張の再読み込み直後などは受け手が居ない。状態を取り戻せないだけで、
       // 次の state/changed で追いつくため、ここで操作を止める必要はない
       console.warn(`状態を取得できませんでした: ${String(error)}`);
@@ -1316,35 +1443,41 @@ function recoverFromState(): void {
 }
 
 /**
- * 起動時に設定を読む。
+ * 起動時に設定を読む。**reject しない。**
  *
  * 読めなくても操作は続けさせる。既定値のまま動く方が、バーごと出ないより
  * ましで、上限の食い違いも起きない (全員が既定値を見る)
  */
-function loadInitialSettings(): void {
-  void loadSettings()
-    .then((settings) => {
-      maxClipSec = settings.maxClipSec;
-      applyMode(settings.mode);
-    })
-    .catch((error: unknown) => {
-      console.warn(`設定を読めませんでした: ${String(error)}`);
-    });
+async function loadInitialSettings(): Promise<void> {
+  const id = runId;
+  try {
+    const settings = await loadSettings();
+    if (!isCurrentRun(id)) return;
+    maxClipSec = settings.maxClipSec;
+    applyMode(settings.mode);
+  } catch (error) {
+    if (!isCurrentRun(id)) return;
+    console.warn(`設定を読めませんでした: ${String(error)}`);
+  }
 }
 
-// 設定は**別のタブで変えられる**。保存ボタンに繋ぐだけでは、開いたままの
-// タブが古い上限のまま残り、そのタブでだけ録画の長さが違うことになる。
-//
-// **通知が新しい値を持っているので読み直さない。** ここで loadSettings すると、
-// 設定を 1 回保存するたびに、開いている YouTube タブの数だけ storage を
-// 往復することになる (書いた当のタブでも発火する)
-chrome.storage.onChanged.addListener((changes, areaName) => {
+/**
+ * 設定は popup で変えられる。開いたままのタブすべてに届くので、ここで追いつく。
+ *
+ * **通知が新しい値を持っているので読み直さない。** ここで loadSettings すると、
+ * 設定を 1 回保存するたびに、開いている YouTube タブの数だけ storage を
+ * 往復することになる
+ */
+function onSettingsChanged(
+  changes: Record<string, chrome.storage.StorageChange>,
+  areaName: string,
+): void {
   const change = areaName === "sync" ? changes[SETTINGS_KEY] : undefined;
   if (change === undefined) return;
   const settings = mergeSettings(change.newValue);
   maxClipSec = settings.maxClipSec;
   applyMode(settings.mode);
-});
+}
 
 /** 直前に見ていた URL。SPA 遷移の検出に使う */
 let lastHref = location.href;
@@ -1355,13 +1488,9 @@ const themeObserver = new MutationObserver(() => {
   const bar = document.getElementById(BAR_ID);
   if (bar !== null) applyPalette(bar, isDarkTheme());
 });
-themeObserver.observe(document.documentElement, {
-  attributes: true,
-  attributeFilter: ["dark"],
-});
 
 // YouTube は SPA 遷移するため DOM 変化を監視して再マウントする
-const observer = new MutationObserver(() => {
+const pageObserver = new MutationObserver(() => {
   if (location.href !== lastHref) {
     lastHref = location.href;
     // 別の動画へ移ったら、範囲も帯もこの画面のものではなくなる。帯を残すと
@@ -1372,7 +1501,77 @@ const observer = new MutationObserver(() => {
   }
   mount();
 });
-observer.observe(document.body, { childList: true, subtree: true });
-mount();
-loadInitialSettings();
-recoverFromState();
+
+/** オンにする。バーを出し、ページと service worker の見張りを始める。呼ぶのは switch driver だけ */
+function start(): void {
+  running = true;
+  runId += 1;
+  lastHref = location.href;
+
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  chrome.storage.onChanged.addListener(onSettingsChanged);
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["dark"],
+  });
+  pageObserver.observe(document.body, { childList: true, subtree: true });
+  mount();
+
+  // **設定を読んでから状態を取り戻す。** 逆になると、戻した区間を「モードが変わった」
+  // として applyMode が RESET_MARKS で消す
+  const id = runId;
+  void loadInitialSettings().then(() => {
+    if (isCurrentRun(id)) recoverFromState();
+  });
+}
+
+/**
+ * オフにする。start() が始めたものをすべて外し、覚えていることを捨てる。
+ *
+ * 区間とクリップは service worker が持っているので失われない。オンに戻すと
+ * タブを読み込み直したときと同じ経路 (content/loaded) で取り戻す
+ */
+function stop(): void {
+  running = false;
+  runId += 1;
+
+  chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+  chrome.storage.onChanged.removeListener(onSettingsChanged);
+  themeObserver.disconnect();
+  pageObserver.disconnect();
+  cancelAnimationFrame(playheadFrame);
+  playheadWatched = false;
+
+  cancelPreviewWatch();
+  cancelWatch?.();
+  cancelWatch = null;
+  abortRecording();
+
+  document.getElementById(BAR_ID)?.remove();
+  clearOverlay();
+  rangeBar?.destroy();
+  rangeBar = null;
+  segmentList = null;
+
+  currentSegments = [];
+  selectedIndex = -1;
+  mode = "simple";
+  pendingMode = null;
+  lastKind = "idle";
+  selectLastOnNextState = false;
+  removedIndexOnNextState = null;
+  rangeVideoId = null;
+  busy = false;
+  rangeEditable = false;
+  maxClipSec = DEFAULT_MAX_CLIP_SEC;
+  capturing = false;
+}
+
+// **読み込み時にするのは、オン / オフを読んで見張ることだけ。** オンなら読んだ後に start() が
+// 走り、オフならページに何もしない。このタブで録画が走っている間は stop を待つ
+const driver = createSwitchDriver({
+  start,
+  stop,
+  canStop: () => !capturing,
+  onStopDeferred,
+});
