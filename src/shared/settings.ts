@@ -151,7 +151,7 @@ export function parseMode(input: string): FieldResult {
  * 型を保証しない。
  *
  * 設定がまだ無いチャンネルでは空を返す。**画面の表示と本文の組み立ては
- * 同じ関数から引くこと。** 別々に書くと「パネルには出ているのに本文に
+ * 同じ関数から引くこと。** 別々に書くと「設定には出ているのに本文に
  * 入らない」食い違いが生まれる
  */
 export function hashtagsFor(
@@ -275,8 +275,8 @@ export type SelectOption = { value: string; label: string };
 /**
  * 入力欄の種類。
  *
- * **パネルはこれを見て作り分ける。`key` を見て分岐しない。** key で分岐すると、
- * 項目を足すたびにパネルへ戻ってくることになり、「触るのは `Settings` と
+ * **フォーム (popup) はこれを見て作り分ける。`key` を見て分岐しない。** key で分岐すると、
+ * 項目を足すたびにフォームへ戻ってくることになり、「触るのは `Settings` と
  * `SETTINGS_FIELDS` の 2 箇所だけ」という性質が崩れる。
  */
 export type FieldControl =
@@ -290,10 +290,10 @@ export type SettingsField = {
   /**
    * チャンネルが必要な項目かどうか。
    * `channel` の項目は、チャンネルを特定できない画面では入力させない。
-   * **パネルが分岐するのはここだけ。** `key` を見て分岐してはいけない
+   * **フォームが分岐するのはここだけ。** `key` を見て分岐してはいけない
    */
   scope: "global" | "channel";
-  /** 入力欄の種類。パネルはこれを見て作り分ける */
+  /** 入力欄の種類。フォームはこれを見て作り分ける */
   control: FieldControl;
   /**
    * 入力欄の下に出す短い説明。
@@ -318,7 +318,7 @@ export type SettingsField = {
 /**
  * 画面に出す設定項目。
  *
- * パネルはこれを並べるだけで、項目ごとの分岐を持たない
+ * popup のフォームはこれを並べるだけで、項目ごとの分岐を持たない
  */
 export const SETTINGS_FIELDS: readonly SettingsField[] = [
   // **先頭に置く。** 他の項目の意味がモードによって変わる (最大秒数は合計に効く)

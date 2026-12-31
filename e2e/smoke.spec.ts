@@ -88,7 +88,7 @@ test("IN を指定するとページ内で録画を始められる", async () =>
   // 操作はページ内で完結する。録画はここから始められる
   await expect(bar.getByRole("button", { name: "● 録画" })).toBeEnabled();
 
-  // popup は状態を映すだけ。YouTube 以外のタブにいるときの逃げ道として残す
+  // popup は状態の表示と、オン / オフ・設定を持つ。切り抜きの操作は持たない
   const popup = await context.newPage();
   await popup.goto(
     `chrome-extension://${extensionId}/src/popup/popup.html`,
@@ -97,12 +97,28 @@ test("IN を指定するとページ内で録画を始められる", async () =>
   await expect(popup.locator("#message")).toHaveText(
     "0:05 〜 0:20 (15秒) を録画できます",
   );
-  await expect(popup.getByRole("button")).toHaveCount(0);
+  await expect(popup.getByRole("button")).toHaveText(["保存"]);
+
+  // オフにすると YouTube のページから消え、戻すと読み込み直さずに範囲ごと戻る
+  const ours = page.locator("[id^='yt-clip']");
+  await popup.getByRole("switch").uncheck();
+  await expect(ours).toHaveCount(0);
+  await expect(popup.locator("#message")).toContainText("オフです");
+  await popup.getByRole("switch").check();
+  await expect(page.locator("#yt-clip-bar-status")).toHaveText(
+    "0:05 〜 0:20 (15秒)",
+  );
+
+  // popup で保存した設定が、開いたままのタブに効く (保存すると popup は閉じる)
+  const closed = popup.waitForEvent("close");
+  await popup.getByLabel("モード").selectOption("edit");
+  await popup.getByRole("button", { name: "保存" }).click();
+  await closed;
+  await expect(bar.getByRole("button", { name: "＋ 区間を追加" })).toBeVisible();
 
   // ここから先 (実際の録画) は自動化していない。録画は実時間かかるうえ、
   // 生成された動画の中身 (音声トラックの有無・解像度など) は目や耳で確認
   // するしかない。録画以降は docs/manual-check.md の手動確認で担保する。
 
-  await popup.close();
   await page.close();
 });
